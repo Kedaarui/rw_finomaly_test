@@ -1,19 +1,20 @@
 """
-Finomaly Pattern Miner v3
-无监督学习挖掘引擎 — 先全局匹配 → 对每个匹配组提取共享字段值(规则) → 聚合评分 → 推荐
-流程: 全局匹配 → 提取组内共性 → 聚合共性模式 → 评分排序 → 推荐确认 → 迭代
-
-"学习"体现在: 算法从匹配结果中自动学习"哪些字段值组合能形成有效配对"，
-不需要人工指定分组键，也不需要预定义字段组合。
+Finomaly Pattern Miner v4
+无监督机器学习挖掘引擎
+训练: 字段值 one-hot → MiniBatchKMeans 聚类 → 从聚类提取共享字段作为规则
+评分: 对每科目每条 ML 规则做: 过滤 → 零和配对 → 评分
 """
 
 import sys; sys.path.insert(0, '/tmp/finomaly')
 import pandas as pd; import numpy as np
-from collections import defaultdict, Counter
-from dataclasses import dataclass
+from collections import defaultdict
+from dataclasses import dataclass, field
 from warnings import filterwarnings; filterwarnings('ignore')
 from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.feature_extraction import DictVectorizer
 from sklearn.cluster import DBSCAN, MiniBatchKMeans
+import joblib
+import os
 
 
 AMOUNT_TOL = 0.01
@@ -22,7 +23,7 @@ AMOUNT_TOL = 0.01
 @dataclass
 class MinedRule:
     account: str
-    group_keys: str       # "profit_center=PC01|document_type=ZU" 等
+    group_keys: str
     total_score: float
     match_rate: float
     amount_rate: float
@@ -57,12 +58,22 @@ class PatternMiner:
 
     MIN_SCORE = 0.12
 
-    def __init__(self):
-        self._group_counter = 0
+    def __init__(self, n_patterns=50):
+        self.n_patterns = n_patterns
+        self._mg_counter = 0
+        # ML artifacts
+        self.vec = None
+        self.nmf_model = None
+        self.feature_names_ = None
+        self.ml_rules_ = []
 
-    def _next_id(self):
-        self._group_counter += 1
-        return f'G{self._group_counter:06d}'
+    def _next_group_id(self):
+        self._mg_counter += 1
+        return f'G{self._mg_counter:06d}'
+
+    # ===============================================================
+    # 预处理: 文本聚类
+    # ===============================================================
 
     def _add_text_clusters(self, df):
         if 'Text' not in df.columns or '__tc' in df.columns:
@@ -80,9 +91,161 @@ class PatternMiner:
         df['__tc'] = clusters.astype(str)
         return df
 
-    # ------------------------------------------------------------------
-    # Step 1: Global matching
-    # ------------------------------------------------------------------
+    # ===============================================================
+    # ML: 特征工程 → NMF 训练 → 模式提取
+    # ===============================================================
+
+    def _build_feature_matrix(self, df):
+        """One-hot 编码字段值 → 稀疏特征矩阵。"""
+        records = []
+        for _, row in df.iterrows():
+            rec = {}
+            for short, col in self.FIELD_MAP.items():
+                if col not in df.columns:
+                    continue
+                val = row[col]
+                if pd.notna(val):
+                    s = str(val).strip()
+                    if s and s != 'nan':
+                        rec[f'{short}={s}'] = 1
+            if '__tc' in df.columns:
+                tc = row['__tc']
+                if pd.notna(tc):
+                    s = str(tc).strip()
+                    if s and s != '-1':
+                        rec[f'text_cluster={s}'] = 1
+            records.append(rec)
+
+        if self.vec is None:
+            self.vec = DictVectorizer(sparse=True)
+            X = self.vec.fit_transform(records)
+            self.feature_names_ = self.vec.get_feature_names_out()
+        else:
+            X = self.vec.transform(records)
+        return X
+
+    # ---------------------------------------------------------------
+    # 从聚类数据提取规则 (train / partial_fit 共用)
+    # ---------------------------------------------------------------
+
+    def _extract_rules_from_labels(self, df, labels):
+        """从带标签的数据中提取每条规则: 每字段取聚类内最常出现的值。"""
+        n_clusters = labels.max() + 1
+        rules = {}
+        for cid in range(n_clusters):
+            mask = labels == cid
+            if mask.sum() < 2:
+                continue
+            sub = df[mask]
+            parts = []
+            for short, col in self.FIELD_MAP.items():
+                if col not in sub.columns:
+                    continue
+                vals = sub[col].dropna()
+                if len(vals) == 0:
+                    continue
+                vc = vals.astype(str).value_counts()
+                top_val = vc.index[0]
+                top_pct = vc.iloc[0] / len(vals)
+                if top_pct >= 0.4:
+                    parts.append(f'{short}={top_val}')
+            if '__tc' in sub.columns:
+                tc_vals = sub['__tc'].dropna()
+                if len(tc_vals) > 0:
+                    vc = tc_vals.astype(str).value_counts()
+                    top_tc = vc.index[0]
+                    if vc.iloc[0] / len(tc_vals) >= 0.4:
+                        parts.append(f'text_cluster={top_tc}')
+            if parts:
+                rules[cid] = '|'.join(parts[:6])
+        return rules
+
+    # ---------------------------------------------------------------
+    # 训练
+    # ---------------------------------------------------------------
+
+    def train(self, df):
+        """从头训练: 构建特征 → 聚类 → 从聚类成员提取规则。"""
+        print("  [ML训练] 构建字段特征矩阵...", file=sys.stderr)
+        X = self._build_feature_matrix(df)
+        n_feat = X.shape[1]
+        n_clusters = min(self.n_patterns, int(np.sqrt(len(df) / 2)), 80)
+        print(f"  [ML训练] 特征数={n_feat}, 聚类数={n_clusters}", file=sys.stderr)
+
+        X = X.tocsr()
+        X.indices = X.indices.astype(np.int32)
+        X.indptr = X.indptr.astype(np.int32)
+        X.data = X.data.astype(np.float32)
+
+        self.km_model = MiniBatchKMeans(
+            n_clusters=n_clusters, random_state=42, batch_size=4096)
+        labels = self.km_model.fit_predict(X)
+
+        df_tmp = df.reset_index(drop=True)
+        rules_dict = self._extract_rules_from_labels(df_tmp, labels)
+        self.ml_rules_ = list(set(rules_dict.values()))
+        print(f"  [ML训练] 发现 {len(self.ml_rules_)} 个候选模式", file=sys.stderr)
+
+    # ---------------------------------------------------------------
+    # 增量训练
+    # ---------------------------------------------------------------
+
+    def partial_fit(self, df):
+        """增量训练: 更新质心 → 预测新数据 → 提取新规则 → 合并。"""
+        if self.km_model is None:
+            print("  [ML增量] 无已有模型, 执行完整训练", file=sys.stderr)
+            self.train(df)
+            return
+
+        X = self._build_feature_matrix(df)
+        X = X.tocsr()
+        X.indices = X.indices.astype(np.int32)
+        X.indptr = X.indptr.astype(np.int32)
+        X.data = X.data.astype(np.float32)
+
+        self.km_model.partial_fit(X)
+        labels = self.km_model.predict(X)
+
+        df_tmp = df.reset_index(drop=True)
+        new_rules = self._extract_rules_from_labels(df_tmp, labels)
+        existing = set(self.ml_rules_)
+        for rule_str in new_rules.values():
+            if rule_str not in existing:
+                self.ml_rules_.append(rule_str)
+                existing.add(rule_str)
+        print(f"  [ML增量] 更新后 {len(self.ml_rules_)} 个候选模式 "
+              f"(新增 {len(new_rules)} 条)", file=sys.stderr)
+
+    # ---------------------------------------------------------------
+    # 模型持久化
+    # ---------------------------------------------------------------
+
+    def save_model(self, path):
+        """保存完整模型: vec + 聚类质心 + 规则。"""
+        joblib.dump({
+            'vec': self.vec,
+            'km_model': self.km_model,
+            'feature_names_': self.feature_names_,
+            'ml_rules_': self.ml_rules_,
+            'n_patterns': self.n_patterns,
+        }, path)
+        print(f"  [ML] 模型已保存: {path} ({len(self.ml_rules_)} 个模式)", file=sys.stderr)
+
+    def load_model(self, path):
+        """加载完整模型。"""
+        state = joblib.load(path)
+        self.vec = state['vec']
+        self.km_model = state['km_model']
+        self.feature_names_ = state['feature_names_']
+        self.ml_rules_ = state['ml_rules_']
+        self.n_patterns = state['n_patterns']
+        if hasattr(self.km_model, 'n_clusters'):
+            print(f"  [ML] 模型已加载: {path} ({len(self.ml_rules_)} 个模式, "
+                  f"{self.km_model.n_clusters} 个聚类)", file=sys.stderr)
+
+    # ===============================================================
+    # 零和配对 (同 v3)
+    # ===============================================================
 
     def _global_matches(self, df, max_pair_cut=3000):
         amts = df['Amount in local currency'].values
@@ -145,260 +308,167 @@ class PatternMiner:
 
         return matched
 
-    # ------------------------------------------------------------------
-    # Step 2: Extract shared fields within each match group
-    #   "学习"环节 — 从已匹配的组中学习"哪些字段值是这个组的共同特征"
-    # ------------------------------------------------------------------
+    # ===============================================================
+    # 规则过滤器 (解析 rule_str → 布尔掩码)
+    # ===============================================================
 
-    @staticmethod
-    def _shared_fields(grp, idxs):
-        """提取一组条目中所有字段的共同值。"""
-        shared = {}
-        field_cols = {
-            'profit_center': 'Profit Center', 'assignment': 'Assignment',
-            'trading_partner': 'Trading partner', 'reference': 'Reference',
-            'document_type': 'Document Type',
-        }
-        for short_name, col_name in field_cols.items():
-            if col_name not in grp.columns:
+    def _rule_mask(self, grp, rule_str):
+        """对 DataFrame 应用规则条件, 返回布尔掩码。"""
+        mask = pd.Series(True, index=grp.index)
+        if not rule_str:
+            return mask
+        field_map = {**self.FIELD_MAP, 'text_cluster': '__tc'}
+        for part in rule_str.split('|'):
+            if '=' not in part:
                 continue
-            vals = grp.loc[idxs, col_name]
-            vals_filled = vals.fillna('__NULL__').astype(str)
-            unique_vals = vals_filled.unique()
-            if len(unique_vals) == 1 and unique_vals[0] != '__NULL__':
-                shared[short_name] = unique_vals[0]
-
-        if '__tc' in grp.columns:
-            tc_vals = grp.loc[idxs, '__tc'].fillna('-1').astype(str)
-            unique_tc = tc_vals.unique()
-            if len(unique_tc) == 1 and unique_tc[0] != '-1':
-                shared['text_cluster'] = unique_tc[0]
-
-        return shared
-
-    # ------------------------------------------------------------------
-    # Step 3: Aggregate rules from match groups
-    #   多个匹配组共享同一组共性字段值 → 聚合为一条规则
-    # ------------------------------------------------------------------
-
-    def _aggregate_rules(self, shared_list, match_groups, grp, account='',
-                          out_match_groups=None):
-        """Aggregate shared-field signatures into scored rules.
-        match_rate and amount_rate are relative to the subset matching the rule.
-        If out_match_groups is given, assign confidence scores to each."""
-        sig_groups = defaultdict(list)
-        sig_indices = defaultdict(list)
-        for i, (s_dict, size, amt_sum) in enumerate(shared_list):
-            sig = tuple(sorted(s_dict.items()))
-            sig_groups[sig].append((size, amt_sum))
-            sig_indices[sig].append(i)
-
-        total_items_acct = len(grp)
-        total_abs_acct = grp['Amount in local currency'].abs().sum()
-
-        rules = []
-        for sig, entries in sig_groups.items():
-            if not sig:
+            k, v = part.split('=', 1)
+            col = field_map.get(k)
+            if col is None or col not in grp.columns:
                 continue
+            fill = '-1' if col == '__tc' else '__NULL__'
+            mask &= (grp[col].fillna(fill).astype(str) == v)
+        return mask
 
-            rule_parts = [f'{k}={v}' for k, v in sig]
-            rule_str = '|'.join(rule_parts)
+    # ===============================================================
+    # 规则评分
+    # ===============================================================
 
-            n_matched = sum(e[0] for e in entries)
-            total_amt = sum(e[1] for e in entries)
-            n_groups = len(entries)
+    def _score_rule(self, rule_str, grp, account):
+        """对单科目应用 ML 规则 → 零和配对 → 评分。"""
+        mask = self._rule_mask(grp, rule_str)
+        if mask.sum() < 2:
+            return None, []
 
-            # Compute subset size: items matching this rule's conditions
-            mask = pd.Series(True, index=grp.index)
-            field_cols = {
-                'profit_center': 'Profit Center', 'assignment': 'Assignment',
-                'trading_partner': 'Trading partner', 'reference': 'Reference',
-                'document_type': 'Document Type',
-            }
-            for k, v in sig:
-                if k == 'text_cluster':
-                    if '__tc' in grp.columns:
-                        mask &= (grp['__tc'].fillna('-1').astype(str) == v)
-                elif k in field_cols:
-                    col = field_cols[k]
-                    if col in grp.columns:
-                        mask &= (grp[col].fillna('__NULL__').astype(str) == v)
-            subset_size = mask.sum()
+        sub = grp[mask].copy()
+        matches = self._global_matches(sub)
+        if not matches:
+            return None, []
 
-            match_rate = n_matched / subset_size if subset_size > 0 else 0
-            subset_abs = grp.loc[mask, 'Amount in local currency'].abs().sum() if subset_size > 0 else 1
-            amount_rate = total_amt / subset_abs if subset_abs > 0 else 0
+        n_matched = sum(len(m) for m in matches)
+        n_groups = len(matches)
+        total_amt = sum(sub.loc[m, 'Amount in local currency'].abs().sum() for m in matches)
 
-            avg_cpt = n_matched / max(n_groups, 1) if n_groups > 0 else 3.0
-            zsr = n_groups / max(len(match_groups), 1)
+        subset_size = mask.sum()
+        subset_abs = grp.loc[mask, 'Amount in local currency'].abs().sum()
+        match_rate = n_matched / subset_size if subset_size else 0
+        amount_rate = total_amt / subset_abs if subset_abs else 0
+        avg_cpt = n_matched / max(n_groups, 1)
 
-            score = (self.WEIGHTS['match_rate'] * match_rate +
-                     self.WEIGHTS['amount_rate'] * amount_rate +
-                     self.WEIGHTS['compactness'] * min(avg_cpt / 4, 1) +
-                     self.WEIGHTS['zero_sum_rate'] * zsr)
+        total_acct = len(grp)
+        max_possible_groups = min(
+            (grp['Amount in local currency'] > AMOUNT_TOL).sum(),
+            (grp['Amount in local currency'] < -AMOUNT_TOL).sum()
+        ) or 1
+        zsr = n_groups / max_possible_groups
 
-            if score < self.MIN_SCORE:
-                continue
+        score = (self.WEIGHTS['match_rate'] * match_rate +
+                 self.WEIGHTS['amount_rate'] * amount_rate +
+                 self.WEIGHTS['compactness'] * min(avg_cpt / 4, 1) +
+                 self.WEIGHTS['zero_sum_rate'] * zsr)
 
-            rules.append(MinedRule(
-                account=account, group_keys=rule_str,
-                total_score=round(score, 4),
-                match_rate=round(match_rate, 4),
-                amount_rate=round(amount_rate, 4),
-                avg_compactness=round(avg_cpt, 2),
-                zero_sum_groups=n_groups,
-                total_groups=len(match_groups),
-                matched_items=n_matched,
-                total_items=subset_size,
+        if score < self.MIN_SCORE:
+            return None, []
+
+        rule = MinedRule(
+            account=account, group_keys=rule_str,
+            total_score=round(score, 4),
+            match_rate=round(match_rate, 4),
+            amount_rate=round(amount_rate, 4),
+            avg_compactness=round(avg_cpt, 2),
+            zero_sum_groups=n_groups,
+            total_groups=len(matches),
+            matched_items=n_matched,
+            total_items=subset_size,
+        )
+
+        groups = []
+        for g in matches:
+            groups.append(MatchGroup(
+                group_id=self._next_group_id(),
+                rule=rule_str,
+                confidence=round(score, 4),
+                item_ids=list(g),
+                amount_sum=round(sub.loc[g, 'Amount in local currency'].sum(), 2),
+                account=account,
             ))
 
-        return rules
+        return rule, groups
 
-    # ------------------------------------------------------------------
-    # Main mine
-    # ------------------------------------------------------------------
+    # ===============================================================
+    # 主挖掘入口 (混合: v3 共享字段 + NMF ML 规则)
+    # ===============================================================
 
-    def mine(self, df):
+    def mine(self, df, model_path=None, partial=False):
+        """ML-only 挖掘: 训练/增量 → 对所有科目评分每条规则。
+
+        Parameters
+        ----------
+        df : DataFrame
+        model_path : str or None
+            模型文件路径。若存在且 partial=True → 加载后 partial_fit；
+            若存在且 partial=False → 直接加载；
+            不存在 → 从头训练。
+        partial : bool
+            是否增量训练 (保留已有质心并更新)
+        """
         df = self._add_text_clusters(df)
+
+        if model_path and os.path.exists(model_path):
+            self.load_model(model_path)
+            if partial:
+                self.partial_fit(df)
+                self.save_model(model_path)
+        else:
+            self.train(df)
+            if model_path:
+                os.makedirs(os.path.dirname(model_path) or '.', exist_ok=True)
+                self.save_model(model_path)
+
         all_rules = []
         all_match_groups = []
-        mg_counter = 0
+        seen_pairs = set()
 
         for acct, grp in df.groupby('G/L Account'):
             if not (grp['Amount in local currency'].gt(AMOUNT_TOL).any()
                     and grp['Amount in local currency'].lt(-AMOUNT_TOL).any()):
                 continue
 
-            global_matches = self._global_matches(grp)
-            if not global_matches or sum(len(m) for m in global_matches) < 2:
-                continue
-
-            n_items = sum(len(m) for m in global_matches)
-            print(f"  {acct}: 全局匹配发现 {len(global_matches)} 组, "
-                  f"{n_items} 条配对", file=sys.stderr)
-
-            # For each match group, extract shared field values
-            match_data = []
-            for g in global_matches:
-                idxs = g
-                shared = self._shared_fields(grp, idxs)
-                if not shared:
+            # 对所有 ML 规则评分
+            for rule_str in self.ml_rules_:
+                rule, groups = self._score_rule(rule_str, grp, acct)
+                if rule is None or not groups:
                     continue
-                amt_sum = abs(grp.loc[idxs, 'Amount in local currency']).sum()
-                match_data.append((idxs, shared, len(idxs), amt_sum))
-
-            if not match_data:
-                continue
-
-            shared_list = [(s, n, a) for _, s, n, a in match_data]
-            rules = self._aggregate_rules(shared_list, global_matches,
-                                           grp=grp, account=acct)
-            all_rules.extend(rules)
-
-            rule_score_map = {r.group_keys: r.total_score for r in rules}
-            for idxs, shared, _, _ in match_data:
-                rule_parts = [f'{k}={v}' for k, v in sorted(shared.items())]
-                rule_str = '|'.join(rule_parts)
-                if rule_str not in rule_score_map:
-                    continue
-                mg_counter += 1
-                mg = MatchGroup(
-                    group_id=f'G{mg_counter:06d}',
-                    rule=rule_str,
-                    confidence=rule_score_map[rule_str],
-                    item_ids=list(idxs),
-                    amount_sum=round(grp.loc[idxs, 'Amount in local currency'].sum(), 2),
-                    account=acct,
-                )
-                all_match_groups.append(mg)
+                deduped = []
+                for g in groups:
+                    key = tuple(sorted(g.item_ids))
+                    if key not in seen_pairs:
+                        seen_pairs.add(key)
+                        deduped.append(g)
+                if deduped:
+                    all_rules.append(rule)
+                    all_match_groups.extend(deduped)
+                    print(f"  {acct}: {rule_str:<48s} "
+                          f"score={rule.total_score:.3f} 组={len(deduped)}",
+                          file=sys.stderr)
 
         all_rules.sort(key=lambda r: r.total_score, reverse=True)
+        print(f"\n  [完成] {len(all_rules)} 条规则, "
+              f"{len(all_match_groups)} 个匹配组", file=sys.stderr)
         return all_rules, all_match_groups
 
 
-# ---------------------------------------------------------------------------
-# Applicator
-# ---------------------------------------------------------------------------
-
-class RuleApplicator:
-    def __init__(self, df):
-        self.df = df.copy()
-        self._group_counter = 0
-
-    def _next_id(self):
-        self._group_counter += 1
-        return f'G{self._group_counter:06d}'
-
-    def apply(self, rule: MinedRule, miner: PatternMiner):
-        df = self.df.copy()
-        miner._add_text_clusters(df)
-
-        field_map = {
-            'profit_center': 'Profit Center', 'assignment': 'Assignment',
-            'trading_partner': 'Trading partner', 'reference': 'Reference',
-            'document_type': 'Document Type', 'text_cluster': '__tc',
-        }
-
-        conditions = {}
-        if rule.group_keys:
-            for part in rule.group_keys.split('|'):
-                if '=' in part:
-                    k, v = part.split('=', 1)
-                    if k in field_map:
-                        col = field_map[k]
-                        conditions[col] = v
-
-        if not conditions:
-            return [], self.df
-
-        mask = pd.Series(True, index=df.index)
-        for col, val in conditions.items():
-            fill = '-1' if col == '__tc' else '__NULL__'
-            if col in df.columns:
-                mask &= (df[col].fillna(fill).astype(str) == val)
-        df_sub = df[mask].copy()
-
-        if len(df_sub) < 2:
-            return [], self.df
-
-        matched = []
-        used = set()
-
-        for _, grp in df_sub.groupby('G/L Account'):
-            grp_matched = miner._global_matches(grp)
-            if not grp_matched:
-                continue
-            for g in grp_matched:
-                idxs = g
-                result = MatchGroup(
-                    group_id=self._next_id(),
-                    rule=rule.group_keys,
-                    confidence=rule.total_score,
-                    item_ids=grp.loc[idxs, 'Item ID'].tolist() if 'Item ID' in grp.columns else idxs,
-                    amount_sum=round(grp.loc[idxs, 'Amount in local currency'].sum(), 2),
-                    account=rule.account,
-                )
-                matched.append(result)
-                used.update(idxs)
-
-        remaining = df.drop(index=list(used), errors='ignore')
-        self.df = remaining
-        return matched, remaining
-
-
-# ---------------------------------------------------------------------------
+# ===============================================================
 # Pipeline
-# ---------------------------------------------------------------------------
+# ===============================================================
 
-def run(df, top_n=10, auto_select=None):
+def run(df, top_n=10, auto_select=None, model_path='nmf_model.joblib', partial=False):
     print("=" * 60)
-    print("Finomaly Pattern Miner v3")
-    print("无监督学习: 全局匹配 → 学习组内字段共性 → 聚合规则 → 推荐")
+    print("Finomaly Pattern Miner v4 (聚类 无监督学习)")
+    print("训练: MiniBatchKMeans 字段值聚类 → 提取共享字段为规则")
     print("=" * 60)
 
-    miner = PatternMiner()
-    df_clustered = miner._add_text_clusters(df)
-    rules, all_matched = miner.mine(df_clustered)
+    miner = PatternMiner(n_patterns=50)
+    rules, all_matched = miner.mine(df, model_path=model_path, partial=partial)
 
     print(f"\n{'='*60}")
     print(f"发现 {len(rules)} 条规则, {len(all_matched)} 个匹配组  ")
@@ -410,7 +480,7 @@ def run(df, top_n=10, auto_select=None):
     for r in rules:
         by_acct[r.account].append(r)
     print(f"  涉及科目: {dict((k, len(v)) for k, v in by_acct.items())}")
-    print(f"\n📊 Top {min(top_n, len(rules))} 规则")
+    print(f"\nTop {min(top_n, len(rules))} 规则")
     print(f"{'='*60}")
     print(f"{'#':>3} {'科目':<12} {'规则条件':<48} {'Score':>6} {'Match%':>6} {'Amt%':>6} {'组数':>4} {'Cpt':>5}")
     print("-" * 88)
@@ -437,10 +507,10 @@ def run(df, top_n=10, auto_select=None):
     used = set()
     for g in all_matched:
         used.update(g.item_ids)
-    remaining = df_clustered.drop(index=list(used), errors='ignore')
+    remaining = df.drop(index=list(used), errors='ignore')
 
     items = sum(len(g.item_ids) for g in all_matched)
-    print(f"\n📊 本轮:")
+    print(f"\n本轮:")
     print(f"  匹配组数: {len(all_matched)}")
     print(f"  已匹配:   {items} 条")
     print(f"  未匹配:   {len(remaining)} 条")
@@ -458,6 +528,8 @@ if __name__ == '__main__':
     ap.add_argument('-o', '--output', default='mining_result.xlsx')
     ap.add_argument('-n', '--top-n', type=int, default=15)
     ap.add_argument('--auto', type=int, nargs='+', help='非交互模式')
+    ap.add_argument('--model', default='nmf_model.joblib', help='模型文件路径')
+    ap.add_argument('--partial', action='store_true', help='增量训练 (保留已有模型)')
     args = ap.parse_args()
 
     print(f"读取: {args.input} [{args.sheet}]", flush=True)
@@ -467,9 +539,11 @@ if __name__ == '__main__':
     df_orig = df.copy()
     print(f"  条目数: {len(df)}", flush=True)
 
-    rules, remaining, all_matched = run(df, top_n=args.top_n, auto_select=args.auto)
+    rules, remaining, all_matched = run(df, top_n=args.top_n,
+                                         auto_select=args.auto,
+                                         model_path=args.model,
+                                         partial=args.partial)
 
-    # 规则报告
     rule_rows = []
     for r in rules:
         rule_rows.append({
@@ -480,11 +554,9 @@ if __name__ == '__main__':
             'Matched Items': r.matched_items, 'Total Items': r.total_items,
         })
 
-    # 详细匹配组 — 每组条目展开为行, 同组相邻排列
     detail_rows = []
     for g in all_matched:
         for item_id in g.item_ids:
-            # item_ids 是原表的 pandas index
             if item_id in df_orig.index:
                 row = df_orig.loc[item_id].to_dict()
                 detail_rows.append({
@@ -500,10 +572,8 @@ if __name__ == '__main__':
 
     detail_df = pd.DataFrame(detail_rows) if detail_rows else pd.DataFrame()
     if not detail_df.empty:
-        # 按 Group ID 排序，同组排在一起
         detail_df = detail_df.sort_values('Group ID').reset_index(drop=True)
 
-    # 组级汇总
     group_summary_rows = []
     for g in all_matched:
         group_summary_rows.append({
@@ -520,6 +590,7 @@ if __name__ == '__main__':
         ('已清账条目', total_cleared),
         ('未清账条目', len(remaining)),
         ('挖掘规则数', len(rules)),
+        ('ML模型模式数', len(rules)),
         ('覆盖率(%)', round(total_cleared / max(total_all, 1) * 100, 2)),
     ], columns=['指标', '数值'])
 
