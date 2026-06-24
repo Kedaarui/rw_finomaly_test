@@ -15,9 +15,12 @@ from sklearn.feature_extraction import DictVectorizer
 from sklearn.cluster import DBSCAN, MiniBatchKMeans
 import joblib
 import os
+import json
+from datetime import datetime
 
 
 AMOUNT_TOL = 0.01
+MASTER_RULES_FILE = 'master_rules.xlsx'
 
 
 @dataclass
@@ -32,6 +35,7 @@ class MinedRule:
     total_groups: int
     matched_items: int
     total_items: int
+    source: str = 'ml'  # 'master' or 'ml'
 
 @dataclass
 class MatchGroup:
@@ -398,21 +402,64 @@ class PatternMiner:
     # 主挖掘入口 
     # ===============================================================
 
-    def mine(self, df, model_path=None, partial=False):
-        """ML-only 挖掘: 训练/增量 → 对所有科目评分每条规则。
+    def mine(self, df, model_path=None, partial=False, master_rules_path=None):
+        """ML + Master Rules 挖掘: 先应用已确认规则, 剩余数据再进 ML。
 
         Parameters
         ----------
         df : DataFrame
         model_path : str or None
-            模型文件路径。若存在且 partial=True → 加载后 partial_fit；
-            若存在且 partial=False → 直接加载；
-            不存在 → 从头训练。
         partial : bool
-            是否增量训练 (保留已有质心并更新)
+        master_rules_path : str or None
+            已确认规则库路径, 挖掘前先应用这些规则。
         """
+        # ── Phase 0: 应用 Master Rules (已人工确认的规则) ──
+        master_match_groups = []
+        master_used = set()
+        applied_masters = []
+
+        if master_rules_path and os.path.exists(master_rules_path):
+            master_list = load_master_rules(master_rules_path)
+            for acct, grp in df.groupby('G/L Account'):
+                for mr in master_list:
+                    if mr['account'] != acct or mr['status'] != 'active':
+                        continue
+                    mask = self._rule_mask(grp, mr['rule_str'])
+                    if mask.sum() < 2:
+                        continue
+                    sub = grp[mask].copy()
+                    matches = self._global_matches(sub)
+                    if not matches:
+                        continue
+                    matched_ids = set()
+                    for m in matches:
+                        matched_ids.update(m)
+                    master_used.update(matched_ids)
+                    gid = self._next_group_id()
+                    master_match_groups.append(MatchGroup(
+                        group_id=gid, rule=mr['rule_str'],
+                        confidence=mr['score'], item_ids=list(matched_ids),
+                        amount_sum=round(
+                            sub.loc[list(matched_ids), 'Amount in local currency'].sum(), 2),
+                        account=acct,
+                    ))
+                    applied_masters.append(mr)
+                    print(f"  [Master] {acct}: {mr['rule_str']:<48s} "
+                          f"score={mr['score']:.3f} 匹配={len(matched_ids)}",
+                          file=sys.stderr)
+
+            if applied_masters:
+                update_master_usage(
+                    master_rules_path, {m['rule_id'] for m in applied_masters})
+            if master_used:
+                df = df.drop(index=list(master_used), errors='ignore')
+                print(f"  [Master] 预匹配 {len(master_used)} 条, "
+                      f"剩余 {len(df)} 条进入 ML", file=sys.stderr)
+
+        # ── Phase 1: 文本聚类 ──
         df = self._add_text_clusters(df)
 
+        # ── Phase 2: ML 训练/增量 ──
         if model_path and os.path.exists(model_path):
             self.load_model(model_path)
             if partial:
@@ -424,8 +471,9 @@ class PatternMiner:
                 os.makedirs(os.path.dirname(model_path) or '.', exist_ok=True)
                 self.save_model(model_path)
 
-        all_rules = []
-        all_match_groups = []
+        # ── Phase 3: 对所有 ML 规则评分 ──
+        ml_rules = []
+        ml_match_groups = []
         seen_pairs = set()
 
         for acct, grp in df.groupby('G/L Account'):
@@ -433,7 +481,6 @@ class PatternMiner:
                     and grp['Amount in local currency'].lt(-AMOUNT_TOL).any()):
                 continue
 
-            # 对所有 ML 规则评分
             for rule_str in self.ml_rules_:
                 rule, groups = self._score_rule(rule_str, grp, acct)
                 if rule is None or not groups:
@@ -445,30 +492,104 @@ class PatternMiner:
                         seen_pairs.add(key)
                         deduped.append(g)
                 if deduped:
-                    all_rules.append(rule)
-                    all_match_groups.extend(deduped)
+                    ml_rules.append(rule)
+                    ml_match_groups.extend(deduped)
                     print(f"  {acct}: {rule_str:<48s} "
                           f"score={rule.total_score:.3f} 组={len(deduped)}",
                           file=sys.stderr)
 
+        # ── Phase 4: 合并 Master + ML 结果 ──
+        master_mined = []
+        for mr in applied_masters:
+            gs = [g for g in master_match_groups if g.rule == mr['rule_str']]
+            master_mined.append(MinedRule(
+                account=mr['account'], group_keys=mr['rule_str'],
+                total_score=mr['score'],
+                match_rate=0, amount_rate=0, avg_compactness=0,
+                zero_sum_groups=len(gs), total_groups=len(gs),
+                matched_items=sum(len(g.item_ids) for g in gs), total_items=0,
+                source='master',
+            ))
+
+        all_rules = master_mined + ml_rules
+        all_match_groups = master_match_groups + ml_match_groups
+
         all_rules.sort(key=lambda r: r.total_score, reverse=True)
-        print(f"\n  [完成] {len(all_rules)} 条规则, "
+        n_m = sum(1 for r in all_rules if r.source == 'master')
+        print(f"\n  [完成] {len(all_rules)} 条规则 "
+              f"(Master={n_m}, ML={len(all_rules)-n_m}), "
               f"{len(all_match_groups)} 个匹配组", file=sys.stderr)
         return all_rules, all_match_groups
+
+
+# ===============================================================
+# Master Rules 持久化管理
+# ===============================================================
+
+def load_master_rules(path=MASTER_RULES_FILE):
+    """从 Excel 加载已确认的规则列表。"""
+    if not os.path.exists(path):
+        return []
+    df = pd.read_excel(path, sheet_name='master_rules')
+    rules = []
+    for _, row in df.iterrows():
+        rules.append({
+            'rule_id': str(row.get('Rule ID', '')),
+            'account': str(row.get('Account', '')),
+            'fields': json.loads(row.get('Fields', '{}')) if pd.notna(row.get('Fields')) else {},
+            'rule_str': str(row.get('Rule String', '')),
+            'score': float(row.get('Score', 0)),
+            'status': str(row.get('Status', 'active')),
+            'created_date': str(row.get('Created Date', '')),
+            'last_match_date': str(row.get('Last Match Date', '')),
+            'times_used': int(row.get('Times Used', 0)),
+        })
+    return rules
+
+
+def save_master_rules(rules, path=MASTER_RULES_FILE):
+    """保存规则列表到 Excel。"""
+    rows = []
+    for r in rules:
+        rows.append({
+            'Rule ID': r['rule_id'],
+            'Account': r['account'],
+            'Fields': json.dumps(r['fields'], ensure_ascii=False),
+            'Rule String': r['rule_str'],
+            'Score': r['score'],
+            'Status': r['status'],
+            'Created Date': r['created_date'],
+            'Last Match Date': r['last_match_date'],
+            'Times Used': r['times_used'],
+        })
+    df = pd.DataFrame(rows)
+    with pd.ExcelWriter(path, engine='openpyxl') as w:
+        df.to_excel(w, sheet_name='master_rules', index=False)
+
+
+def update_master_usage(path, applied_rule_ids):
+    """更新匹配到的 master rules 的 last_match_date 和 times_used。"""
+    rules = load_master_rules(path)
+    for r in rules:
+        if r['rule_id'] in applied_rule_ids:
+            r['times_used'] += 1
+            r['last_match_date'] = datetime.now().strftime('%Y-%m-%d')
+    save_master_rules(rules, path)
 
 
 # ===============================================================
 # Pipeline
 # ===============================================================
 
-def run(df, top_n=10, auto_select=None, model_path='nmf_model.joblib', partial=False):
+def run(df, top_n=10, auto_select=None, model_path='nmf_model.joblib', partial=False, master_rules_path=None):
     print("=" * 60)
     print("Finomaly Pattern Miner v4 (聚类 无监督学习)")
     print("训练: MiniBatchKMeans 字段值聚类 → 提取共享字段为规则")
     print("=" * 60)
 
     miner = PatternMiner(n_patterns=50)
-    rules, all_matched = miner.mine(df, model_path=model_path, partial=partial)
+    rules, all_matched = miner.mine(df, model_path=model_path, partial=partial,
+                                     master_rules_path=master_rules_path)
 
     print(f"\n{'='*60}")
     print(f"发现 {len(rules)} 条规则, {len(all_matched)} 个匹配组  ")
@@ -530,6 +651,7 @@ if __name__ == '__main__':
     ap.add_argument('--auto', type=int, nargs='+', help='非交互模式')
     ap.add_argument('--model', default='nmf_model.joblib', help='模型文件路径')
     ap.add_argument('--partial', action='store_true', help='增量训练 (保留已有模型)')
+    ap.add_argument('--master', default=None, help='Master rules 文件路径 (已人工确认的规则库)')
     args = ap.parse_args()
 
     print(f"读取: {args.input} [{args.sheet}]", flush=True)
@@ -542,17 +664,23 @@ if __name__ == '__main__':
     rules, remaining, all_matched = run(df, top_n=args.top_n,
                                          auto_select=args.auto,
                                          model_path=args.model,
-                                         partial=args.partial)
+                                         partial=args.partial,
+                                         master_rules_path=args.master)
 
     rule_rows = []
+    ml_rule_rows = []
     for r in rules:
-        rule_rows.append({
+        row = {
             'Account': r.account, 'Rule': r.group_keys,
             'Total Score': r.total_score, 'Match Rate': r.match_rate,
             'Amount Rate': r.amount_rate, 'Compactness': r.avg_compactness,
             'Matched Groups': r.zero_sum_groups,
             'Matched Items': r.matched_items, 'Total Items': r.total_items,
-        })
+            'Source': r.source,
+        }
+        rule_rows.append(row)
+        if r.source == 'ml':
+            ml_rule_rows.append(row)
 
     detail_rows = []
     for g in all_matched:
@@ -594,13 +722,42 @@ if __name__ == '__main__':
         ('覆盖率(%)', round(total_cleared / max(total_all, 1) * 100, 2)),
     ], columns=['指标', '数值'])
 
+    # ── 待审核规则 (仅 ML 发现的新规则, 按字段拆行) ──
+    review_rows = []
+    for i, r in enumerate(rules):
+        if r.source != 'ml':
+            continue
+        rule_id = f'ML-{i+1:03d}'
+        for part in r.group_keys.split('|'):
+            if '=' in part:
+                field, value = part.split('=', 1)
+            else:
+                field, value = part, ''
+            review_rows.append({
+                '规则ID': rule_id,
+                '科目': r.account,
+                '规则字符串': r.group_keys,
+                '字段': field,
+                '字段值': value,
+                '字段说明': '(空)' if not value else '',
+                'Score': r.total_score,
+                '审核状态': 'pending',
+                '审核备注': '',
+            })
+    review_df = pd.DataFrame(review_rows) if review_rows else pd.DataFrame()
+
     with pd.ExcelWriter(args.output, engine='openpyxl') as w:
         pd.DataFrame(rule_rows).to_excel(w, sheet_name='规则报告', index=False)
         if not group_df.empty:
             group_df.to_excel(w, sheet_name='匹配组汇总', index=False)
         if not detail_df.empty:
             detail_df.to_excel(w, sheet_name='匹配明细', index=False)
+        if not review_df.empty:
+            review_df.to_excel(w, sheet_name='待审核规则', index=False)
         remaining.to_excel(w, sheet_name='未清账条目', index=False)
         summary.to_excel(w, sheet_name='统计摘要', index=False)
 
     print(f"\n输出: {args.output}")
+    if not review_df.empty:
+        print(f"待审核规则: {len(review_rows)//max(1, review_df['字段'].nunique())} 条 "
+              f"(详见 '{args.output}' 中的 '待审核规则' sheet)")
