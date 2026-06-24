@@ -13,7 +13,7 @@ from collections import defaultdict, Counter
 from dataclasses import dataclass
 from warnings import filterwarnings; filterwarnings('ignore')
 from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.cluster import DBSCAN
+from sklearn.cluster import DBSCAN, MiniBatchKMeans
 
 
 AMOUNT_TOL = 0.01
@@ -70,7 +70,13 @@ class PatternMiner:
         df = df.copy()
         tv = TfidfVectorizer(max_features=200, analyzer='char_wb', ngram_range=(2, 4))
         texts = df['Text'].fillna('').astype(str).tolist()
-        clusters = DBSCAN(eps=0.35, min_samples=1, metric='cosine').fit_predict(tv.fit_transform(texts))
+        tdm = tv.fit_transform(texts)
+        n = len(df)
+        if n > 5000:
+            n_clusters = min(50, int(np.sqrt(n / 2)))
+            clusters = MiniBatchKMeans(n_clusters=n_clusters, random_state=0, batch_size=1024).fit_predict(tdm)
+        else:
+            clusters = DBSCAN(eps=0.35, min_samples=1, metric='cosine').fit_predict(tdm)
         df['__tc'] = clusters.astype(str)
         return df
 
@@ -78,7 +84,7 @@ class PatternMiner:
     # Step 1: Global matching
     # ------------------------------------------------------------------
 
-    def _global_matches(self, df):
+    def _global_matches(self, df, max_pair_cut=3000):
         amts = df['Amount in local currency'].values
         idxs = list(df.index)
 
@@ -102,6 +108,8 @@ class PatternMiner:
                 matched.append([idxs[i], idxs[j]])
 
         p_avail = [(i, a) for i, a in pos if i not in used_i]
+        if len(p_avail) > max_pair_cut:
+            p_avail = sorted(p_avail, key=lambda x: abs(x[1]), reverse=True)[:max_pair_cut]
         pair_map = defaultdict(list)
         for ai in range(len(p_avail)):
             ia, aa = p_avail[ai]
@@ -118,6 +126,8 @@ class PatternMiner:
                 matched.append([idxs[ia], idxs[ib], idxs[ni]])
 
         n_avail = [(i, a) for i, a in neg if i not in used_i]
+        if len(n_avail) > max_pair_cut:
+            n_avail = sorted(n_avail, key=lambda x: abs(x[1]), reverse=True)[:max_pair_cut]
         neg_pair_map = defaultdict(list)
         for ai in range(len(n_avail)):
             ia, aa = n_avail[ai]
@@ -364,7 +374,8 @@ def run(df, top_n=10, auto_select=None):
     print("=" * 60)
 
     miner = PatternMiner()
-    rules = miner.mine(df)
+    df_clustered = miner._add_text_clusters(df)
+    rules = miner.mine(df_clustered)
 
     print(f"\n{'='*60}")
     print(f"发现 {len(rules)} 条规则  ")
@@ -401,7 +412,7 @@ def run(df, top_n=10, auto_select=None):
     print("🔄 应用规则...")
     print(f"{'='*60}")
 
-    applicator = RuleApplicator(df)
+    applicator = RuleApplicator(df_clustered)
     all_matched = []
 
     for idx in selected:
@@ -422,7 +433,7 @@ def run(df, top_n=10, auto_select=None):
     if len(df) > 0:
         print(f"  覆盖率:   {total / len(df) * 100:.2f}%")
 
-    return rules, remaining
+    return rules, remaining, all_matched
 
 
 if __name__ == '__main__':
@@ -439,10 +450,12 @@ if __name__ == '__main__':
     df = pd.read_excel(args.input, sheet_name=args.sheet)
     df['G/L Account'] = df['G/L Account'].astype(str)
     df = df[df['Amount in local currency'].notna()]
+    df_orig = df.copy()
     print(f"  条目数: {len(df)}", flush=True)
 
-    rules, remaining = run(df, top_n=args.top_n, auto_select=args.auto)
+    rules, remaining, all_matched = run(df, top_n=args.top_n, auto_select=args.auto)
 
+    # 规则报告
     rule_rows = []
     for r in rules:
         rule_rows.append({
@@ -452,6 +465,39 @@ if __name__ == '__main__':
             'Matched Groups': r.zero_sum_groups,
             'Matched Items': r.matched_items, 'Total Items': r.total_items,
         })
+
+    # 详细匹配组 — 每组条目展开为行, 同组相邻排列
+    detail_rows = []
+    for g in all_matched:
+        for item_id in g.item_ids:
+            # item_ids 是原表的 pandas index
+            if item_id in df_orig.index:
+                row = df_orig.loc[item_id].to_dict()
+                detail_rows.append({
+                    'Group ID': g.group_id, 'Rule': g.rule,
+                    'Score': g.confidence, 'Amount Sum': g.amount_sum,
+                    **row,
+                })
+            else:
+                detail_rows.append({
+                    'Group ID': g.group_id, 'Rule': g.rule,
+                    'Score': g.confidence, 'Amount Sum': g.amount_sum,
+                })
+
+    detail_df = pd.DataFrame(detail_rows) if detail_rows else pd.DataFrame()
+    if not detail_df.empty:
+        # 按 Group ID 排序，同组排在一起
+        detail_df = detail_df.sort_values('Group ID').reset_index(drop=True)
+
+    # 组级汇总
+    group_summary_rows = []
+    for g in all_matched:
+        group_summary_rows.append({
+            'Group ID': g.group_id, 'Rule': g.rule,
+            'Score': g.confidence, 'Amount Sum': g.amount_sum,
+            'Account': g.account, 'Items': len(g.item_ids),
+        })
+    group_df = pd.DataFrame(group_summary_rows) if group_summary_rows else pd.DataFrame()
 
     total_cleared = len(df) - len(remaining)
     total_all = len(df)
@@ -465,6 +511,10 @@ if __name__ == '__main__':
 
     with pd.ExcelWriter(args.output, engine='openpyxl') as w:
         pd.DataFrame(rule_rows).to_excel(w, sheet_name='规则报告', index=False)
+        if not group_df.empty:
+            group_df.to_excel(w, sheet_name='匹配组汇总', index=False)
+        if not detail_df.empty:
+            detail_df.to_excel(w, sheet_name='匹配明细', index=False)
         remaining.to_excel(w, sheet_name='未清账条目', index=False)
         summary.to_excel(w, sheet_name='统计摘要', index=False)
 
