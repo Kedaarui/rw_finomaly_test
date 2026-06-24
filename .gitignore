@@ -1,3 +1,4 @@
-*.xlsx
-__pycache__/
 *.pyc
+__pycache__/
+*.xlsx
+!mining_result.xlsx
