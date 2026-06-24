@@ -1,26 +1,17 @@
 """
 Import Review — 读取人工审核后的 Excel，将 approved 规则导入 master_rules.xlsx
 
-### 审核流程
-1. 打开挖掘结果 Excel 中的 "待审核规则" sheet
-2. 对每个字段条件，在 "审核状态" 列填写 approved / rejected
-3. 运行: python import_review.py mining_result.xlsx
-4. 只有 approved 的字段会被保留，组合成完整规则存入 master_rules.xlsx
+一条规则一行，直接审核「规则字符串」列：
+  规则ID    科目      规则字符串                                          Score  审核状态
+  ML-001  25320000  profit_center=PDF-CB228|trading_partner=00488D      0.436  approved
 
-### 字段级审核示例
-一条规则 profit_center=PDF-CB228|trading_partner=00488D|document_type=
-拆成三行:
-  profit_center=PDF-CB228  → approved
-  trading_partner=00488D   → approved
-  document_type=           → rejected (空值无用)
-最终入库规则: profit_center=PDF-CB228|trading_partner=00488D
+运行: python import_review.py mining_result.xlsx
 """
 
 import sys
 import os
 import json
 import argparse
-from collections import defaultdict
 from datetime import datetime
 
 import pandas as pd
@@ -73,6 +64,16 @@ def next_rule_id(existing_rules):
     return f"MR-{max(nums) + 1:03d}" if nums else "MR-001"
 
 
+def parse_rule_str(rule_str):
+    """把 'profit_center=PDF-CB228|trading_partner=00488D' 解析成 fields dict。"""
+    fields = {}
+    for part in rule_str.split('|'):
+        if '=' in part:
+            k, v = part.split('=', 1)
+            fields[k.strip()] = v.strip()
+    return fields
+
+
 def main():
     ap = argparse.ArgumentParser(
         description='导入人工审核结果到 master_rules.xlsx')
@@ -89,52 +90,34 @@ def main():
         print("审核 sheet 为空, 无需导入")
         return
 
-    required = {'规则ID', '科目', '字段', '字段值', '审核状态'}
+    required = {'规则ID', '科目', '规则字符串', '审核状态'}
     missing = required - set(review_df.columns)
     if missing:
         print(f"错误: 审核 sheet 缺少列: {missing}")
         sys.exit(1)
 
-    # 2. 按规则ID分组, 保留 approved 的字段
-    rule_id_col = '规则ID'
-    account_col = '科目'
-    field_col = '字段'
-    value_col = '字段值'
     status_col = '审核状态'
     score_col = 'Score'
 
+    # 2. 筛选 approved 的规则
+    approved = review_df[review_df[status_col].str.lower().isin(['approved', '是', 'yes', 'true', '1'])]
+    if approved.empty:
+        print("没有 approved 的规则")
+        return
+
     new_rules = []
-    for rid, grp in review_df.groupby(rule_id_col):
-        account = grp[account_col].iloc[0]
-        score = grp[score_col].iloc[0] if score_col in grp.columns else 0
-
-        approved = grp[grp[status_col].str.lower().isin(['approved', '是', 'yes', 'true', '1'])]
-        if approved.empty:
-            print(f"  {rid}: 无 approved 字段, 跳过")
-            continue
-
-        fields = {}
-        parts = []
-        for _, row in approved.iterrows():
-            f = str(row[field_col]).strip()
-            raw = row[value_col]
-            v = str(raw).strip() if pd.notna(raw) else ''
-            fields[f] = v
-            parts.append(f'{f}={v}')
-
-        rule_str = '|'.join(parts)
+    for _, row in approved.iterrows():
+        rule_str = str(row['规则字符串']).strip()
         new_rules.append({
-            'account': account,
+            'account': str(row['科目']).strip(),
             'rule_str': rule_str,
-            'fields': fields,
-            'score': score,
+            'fields': parse_rule_str(rule_str),
+            'score': float(row[score_col]) if score_col in row and pd.notna(row[score_col]) else 0,
         })
-        print(f"  {rid}: {account} → {rule_str}")
+        print(f"  {row['规则ID']}: {row['科目']} → {rule_str}")
 
     # 3. 合并到 master_rules
     existing = load_master_rules(args.master)
-
-    # 去重: 相同 account + rule_str 视为重复
     existing_set = {(r['account'], r['rule_str']) for r in existing}
 
     added = 0

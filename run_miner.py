@@ -94,14 +94,11 @@ def main():
     for i, r in enumerate(rules):
         if r.source != 'ml':
             continue
-        for part in r.group_keys.split('|'):
-            field, value = part.split('=', 1) if '=' in part else (part, '')
-            review_rows.append(dict(
-                规则ID=f'ML-{i+1:03d}', 科目=r.account,
-                规则字符串=r.group_keys, 字段=field, 字段值=value,
-                字段说明='(空)' if not value else '',
-                Score=r.total_score, 审核状态='pending', 审核备注='',
-            ))
+        review_rows.append(dict(
+            规则ID=f'ML-{i+1:03d}', 科目=r.account,
+            规则字符串=r.group_keys,
+            Score=r.total_score, 审核状态='pending', 审核备注='',
+        ))
     review_df = pd.DataFrame(review_rows) if review_rows else pd.DataFrame()
 
     rule_rows = []
@@ -160,7 +157,7 @@ def main():
 
     print(f"\n输出: {args.output}", flush=True)
     if not review_df.empty:
-        print(f"待审核规则: {review_df['规则ID'].nunique()} 条 → "
+        print(f"待审核规则: {len(review_df)} 条 → "
               f"打开 '{args.output}' 的 '待审核规则' sheet 填写审核状态", flush=True)
 
 
