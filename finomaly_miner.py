@@ -1,5 +1,5 @@
 """
-Finomaly Pattern Miner v4
+Finomaly Pattern Miner 
 无监督机器学习挖掘引擎
 训练: 字段值 one-hot → MiniBatchKMeans 聚类 → 从聚类提取共享字段作为规则
 评分: 对每科目每条 ML 规则做: 过滤 → 零和配对 → 评分
@@ -244,7 +244,7 @@ class PatternMiner:
                   f"{self.km_model.n_clusters} 个聚类)", file=sys.stderr)
 
     # ===============================================================
-    # 零和配对 (同 v3)
+    # 零和配对 
     # ===============================================================
 
     def _global_matches(self, df, max_pair_cut=3000):
@@ -395,7 +395,7 @@ class PatternMiner:
         return rule, groups
 
     # ===============================================================
-    # 主挖掘入口 (混合: v3 共享字段 + NMF ML 规则)
+    # 主挖掘入口 
     # ===============================================================
 
     def mine(self, df, model_path=None, partial=False):
