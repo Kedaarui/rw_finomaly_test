@@ -398,6 +398,30 @@ class PatternMiner:
 
         return rule, groups
 
+    def _match_field_group(self, grp, rule_str):
+        """Field-group matching: group by specified fields, zero-sum match within each group.
+        Rule format: field_group:Field1|Field2|..."""
+        prefix = 'field_group:'
+        if not rule_str.startswith(prefix):
+            return None
+        field_list = [f.strip() for f in rule_str[len(prefix):].split('|')
+                      if f.strip() in grp.columns]
+        if not field_list:
+            return None
+
+        all_matches = []
+        for _, sub in grp.groupby(field_list):
+            if len(sub) < 2:
+                continue
+            if not (sub['Amount in local currency'].gt(AMOUNT_TOL).any()
+                    and sub['Amount in local currency'].lt(-AMOUNT_TOL).any()):
+                continue
+            matches = self._global_matches(sub)
+            if matches:
+                all_matches.extend(matches)
+
+        return all_matches if all_matches else None
+
     # ===============================================================
     # 主挖掘入口 
     # ===============================================================
@@ -424,23 +448,33 @@ class PatternMiner:
                 for mr in master_list:
                     if mr['account'] != acct or mr['status'] != 'active':
                         continue
-                    mask = self._rule_mask(grp, mr['rule_str'])
-                    if mask.sum() < 2:
-                        continue
-                    sub = grp[mask].copy()
-                    matches = self._global_matches(sub)
-                    if not matches:
-                        continue
-                    matched_ids = set()
-                    for m in matches:
-                        matched_ids.update(m)
+
+                    if mr.get('rule_type', 'value') == 'field_group':
+                        matches = self._match_field_group(grp, mr['rule_str'])
+                        if matches is None:
+                            continue
+                        matched_ids = set()
+                        for m in matches:
+                            matched_ids.update(m)
+                    else:
+                        mask = self._rule_mask(grp, mr['rule_str'])
+                        if mask.sum() < 2:
+                            continue
+                        sub = grp[mask].copy()
+                        matches = self._global_matches(sub)
+                        if not matches:
+                            continue
+                        matched_ids = set()
+                        for m in matches:
+                            matched_ids.update(m)
+
                     master_used.update(matched_ids)
                     gid = self._next_group_id()
                     master_match_groups.append(MatchGroup(
                         group_id=gid, rule=mr['rule_str'],
                         confidence=mr['score'], item_ids=list(matched_ids),
                         amount_sum=round(
-                            sub.loc[list(matched_ids), 'Amount in local currency'].sum(), 2),
+                            grp.loc[list(matched_ids), 'Amount in local currency'].sum(), 2),
                         account=acct,
                     ))
                     applied_masters.append(mr)
@@ -538,6 +572,7 @@ def load_master_rules(path=MASTER_RULES_FILE):
             'account': str(row.get('Account', '')),
             'fields': json.loads(row.get('Fields', '{}')) if pd.notna(row.get('Fields')) else {},
             'rule_str': str(row.get('Rule String', '')),
+            'rule_type': str(row.get('Rule Type', 'value')),  # 'value' or 'field_group'
             'score': float(row.get('Score', 0)),
             'status': str(row.get('Status', 'active')),
             'created_date': str(row.get('Created Date', '')),
@@ -556,6 +591,7 @@ def save_master_rules(rules, path=MASTER_RULES_FILE):
             'Account': r['account'],
             'Fields': json.dumps(r['fields'], ensure_ascii=False),
             'Rule String': r['rule_str'],
+            'Rule Type': r.get('rule_type', 'value'),
             'Score': r['score'],
             'Status': r['status'],
             'Created Date': r['created_date'],

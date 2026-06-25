@@ -2,3 +2,5 @@
 __pycache__/
 *.xlsx
 !mining_result.xlsx
+!master_rules.xlsx
+*.joblib
